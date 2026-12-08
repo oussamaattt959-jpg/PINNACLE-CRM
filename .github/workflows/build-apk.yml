@@ -1,0 +1,155 @@
+name: Build APK Pinnacle Suite
+
+# À placer dans le dépôt GitHub : .github/workflows/build-apk.yml
+# Fonctionne que le projet soit à la racine du dépôt ou dans un sous-dossier (ex. « pinnacle/ »).
+# Résultat : onglet Actions > l'exécution > « Artifacts » > Pinnacle-Suite-APK (+ somme SHA-256).
+
+on:
+  workflow_dispatch:
+    inputs:
+      skip_tests:
+        description: "Ignorer les tests (à n'utiliser que si les tests bloquent un build de dépannage)"
+        type: boolean
+        default: false
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Tests et APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write   # nécessaire seulement pour publier la Release sur une étiquette v*
+    env:
+      PINNACLE_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      PINNACLE_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      PINNACLE_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+      # Sur une étiquette v*, un APK signé avec la clé de test est REFUSÉ.
+      PINNACLE_REQUIRE_PROD_SIGNING: ${{ startsWith(github.ref, 'refs/tags/v') && '1' || '0' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Localiser le projet Capacitor
+        run: |
+          cfg=$(find . -maxdepth 3 -name capacitor.config.json -not -path '*/node_modules/*' | head -n 1)
+          if [ -z "$cfg" ] || [ ! -f "$(dirname "$cfg")/package.json" ]; then
+            echo "::error::capacitor.config.json / package.json introuvables. Contenu du dépôt :"; ls -la; exit 1
+          fi
+          dir=$(cd "$(dirname "$cfg")" && pwd)
+          echo "PROJECT_DIR=$dir" >> "$GITHUB_ENV"
+          echo "Projet : $dir"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22   # tests TypeScript natifs : Node >= 22.18
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Cache npm
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: npm-${{ runner.os }}-${{ hashFiles('**/package.json') }}
+          restore-keys: npm-${{ runner.os }}-
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('**/package.json', '**/capacitor.config.json') }}
+          restore-keys: gradle-${{ runner.os }}-
+
+      - name: Tests
+        if: ${{ !inputs.skip_tests }}
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: bash scripts/ci-test.sh
+
+      # La clé de test n'est pas dans le dépôt (*.keystore est ignoré par .gitignore) :
+      # elle est régénérée ici si le fichier manque, car les scripts du projet l'exigent.
+      - name: Clé de signature
+        working-directory: ${{ env.PROJECT_DIR }}
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KS_B64" ]; then
+            echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "PINNACLE_RELEASE_KEYSTORE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+            echo "SIGNING=production" >> "$GITHUB_ENV"
+            echo "Clé de PRODUCTION chargée."
+          else
+            if [ "$PINNACLE_REQUIRE_PROD_SIGNING" = "1" ]; then
+              echo "::error::Étiquette v* : le secret ANDROID_KEYSTORE_B64 est obligatoire."; exit 1
+            fi
+            echo "SIGNING=test" >> "$GITHUB_ENV"
+            echo "::warning::Pas de clé de production : APK signé avec une clé de TEST (installation et essais uniquement)."
+          fi
+          if [ ! -f native/pinnacle-debug.keystore ]; then
+            keytool -genkeypair -keystore native/pinnacle-debug.keystore \
+              -storepass android -keypass android -alias androiddebugkey \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Préparer le projet Android
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: bash scripts/ci-prepare.sh
+        env:
+          GITHUB_RUN_NUMBER: ${{ github.run_number }}
+
+      - name: Compiler l'APK debug
+        working-directory: ${{ env.PROJECT_DIR }}/android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: Compiler l'APK release
+        # Sur étiquette v*, l'échec du release fait échouer tout le build.
+        continue-on-error: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        working-directory: ${{ env.PROJECT_DIR }}/android
+        run: ./gradlew assembleRelease --no-daemon --stacktrace
+
+      - name: Vérifier les APK (signature, empreinte)
+        run: |
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n 1)
+          mkdir -p dist
+          out="$PROJECT_DIR/android/app/build/outputs/apk"
+          ok=0
+          for kind in debug release; do
+            src="$out/$kind/app-$kind.apk"
+            [ -f "$src" ] || { echo "::warning::APK $kind absent"; continue; }
+            "$APKSIGNER" verify --verbose --print-certs "$src"
+            cp "$src" "dist/Pinnacle-Suite-$kind.apk"
+            ok=1
+          done
+          [ "$ok" = 1 ] || { echo "::error::Aucun APK produit."; exit 1; }
+          cd dist && sha256sum *.apk | tee SHA256SUMS.txt
+
+      - name: Publier les APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Pinnacle-Suite-APK
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publier une Release (étiquette v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ github.ref_name }}" dist/Pinnacle-Suite-release.apk dist/SHA256SUMS.txt \
+            --repo "${{ github.repository }}" --title "Pinnacle Suite ${{ github.ref_name }}" --generate-notes
